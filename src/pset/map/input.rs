@@ -1297,7 +1297,7 @@ mod tests {
             output: vec![],
         };
 
-        let pset = PartiallySignedTransaction::from_tx(tx);
+        let pset = PartiallySignedTransaction::from_tx(tx).unwrap();
         let input = &pset.inputs()[0];
         assert!(
             input.issuance_value_rangeproof.is_none(),

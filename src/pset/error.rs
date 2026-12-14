@@ -104,6 +104,8 @@ pub enum Error {
     InputCountMismatch,
     /// Output Count Mismatch
     OutputCountMismatch,
+    /// Output nonce is confidential but not a valid public key
+    InvalidOutputNonce,
 }
 
 impl fmt::Display for Error {
@@ -178,6 +180,7 @@ impl fmt::Display for Error {
                 "PSET output count global field must \
                 match the number of outputs",
             ),
+            Error::InvalidOutputNonce => f.write_str("output nonce is not a valid public key"),
         }
     }
 }

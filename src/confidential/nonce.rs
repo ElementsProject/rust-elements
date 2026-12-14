@@ -2,9 +2,11 @@
 
 //! Confiential Nonces
 
+use core::convert::TryFrom;
 use core::fmt;
 use std::io;
 
+use hex::DisplayHex;
 use secp256k1_zkp::rand::{CryptoRng, RngCore};
 use secp256k1_zkp::{self, PublicKey, Secp256k1, SecretKey, Signing};
 #[cfg(feature = "serde")]
@@ -16,7 +18,7 @@ use crate::encoding;
 use crate::hashes::sha256d;
 
 type ExplicitInner = [u8; 32];
-type ConfInner = PublicKey;
+type ConfInner = NonceCommitment;
 
 const EXPLICIT_LEN: usize = 32;
 const CONFIDENTIAL_LEN: usize = 33;
@@ -43,7 +45,7 @@ impl Nonce {
     pub fn new_confidential<R: RngCore + CryptoRng, C: Signing>(
         rng: &mut R,
         secp: &Secp256k1<C>,
-        receiver_blinding_pk: &ConfInner,
+        receiver_blinding_pk: &PublicKey,
     ) -> (Self, SecretKey) {
         let ephemeral_sk = SecretKey::new(rng);
         Self::with_ephemeral_sk(secp, ephemeral_sk, receiver_blinding_pk)
@@ -54,24 +56,28 @@ impl Nonce {
     pub fn with_ephemeral_sk<C: Signing>(
         secp: &Secp256k1<C>,
         ephemeral_sk: SecretKey,
-        receiver_blinding_pk: &ConfInner,
+        receiver_blinding_pk: &PublicKey,
     ) -> (Self, SecretKey) {
-        let sender_pk = ConfInner::from_secret_key(secp, &ephemeral_sk);
+        let sender_pk = PublicKey::from_secret_key(secp, &ephemeral_sk);
         let shared_secret = Self::make_shared_secret(receiver_blinding_pk, &ephemeral_sk);
-        (Self::Confidential(sender_pk), shared_secret)
+        (Self::Confidential(sender_pk.into()), shared_secret)
     }
 
     /// Calculate the shared secret.
+    ///
+    /// Returns [None] if the nonce is not confidential or is not a valid public key.
     pub fn shared_secret(&self, receiver_blinding_sk: &SecretKey) -> Option<SecretKey> {
         match self {
-            Self::Confidential(sender_pk) =>
-                Some(Self::make_shared_secret(sender_pk, receiver_blinding_sk)),
+            Self::Confidential(commitment) => {
+                let sender_pk = PublicKey::from_slice(&commitment.serialize()).ok()?;
+                Some(Self::make_shared_secret(&sender_pk, receiver_blinding_sk))
+            }
             _ => None,
         }
     }
 
     /// Create the shared secret.
-    fn make_shared_secret(pk: &ConfInner, sk: &SecretKey) -> SecretKey {
+    fn make_shared_secret(pk: &PublicKey, sk: &SecretKey) -> SecretKey {
         let xy = secp256k1_zkp::ecdh::shared_secret_point(pk, sk);
         let shared_secret = {
             // Yes, what follows is the compressed representation of a Bitcoin public key.
@@ -98,9 +104,7 @@ impl Nonce {
 
     /// Create from commitment.
     pub fn from_commitment(bytes: &[u8]) -> Result<Self, encode::Error> {
-        Ok(Self::Confidential(
-            ConfInner::from_slice(bytes).map_err(secp256k1_zkp::Error::Upstream)?,
-        ))
+        Ok(Self::Confidential(ConfInner::from_slice(bytes)?))
     }
 
     /// Check if the object is null.
@@ -131,8 +135,32 @@ impl Nonce {
     }
 }
 
-impl From<ConfInner> for Nonce {
-    fn from(from: ConfInner) -> Self { Self::Confidential(from) }
+impl From<PublicKey> for Nonce {
+    fn from(from: PublicKey) -> Self { Self::Confidential(from.into()) }
+}
+
+/// The 33 bytes of a confidential nonce: 0x02 or 0x03, then 32 bytes that need not be
+/// the x coordinate of a point on the curve.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
+pub struct NonceCommitment([u8; CONFIDENTIAL_LEN]);
+
+impl NonceCommitment {
+    /// Create from 33 bytes. Only the first byte is checked.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, encode::Error> {
+        let bytes = <[u8; CONFIDENTIAL_LEN]>::try_from(bytes)
+            .map_err(|_| encode::Error::ParseFailed("nonce commitment must be 33 bytes"))?;
+        match bytes[0] {
+            CONF_PREFIX_1 | CONF_PREFIX_2 => Ok(Self(bytes)),
+            p => Err(encode::Error::InvalidConfidentialPrefix(p)),
+        }
+    }
+
+    /// Returns the 33 bytes.
+    pub fn serialize(&self) -> [u8; CONFIDENTIAL_LEN] { self.0 }
+}
+
+impl From<PublicKey> for NonceCommitment {
+    fn from(from: PublicKey) -> Self { Self(from.serialize()) }
 }
 
 impl fmt::Display for Nonce {
@@ -145,7 +173,7 @@ impl fmt::Display for Nonce {
                 }
                 Ok(())
             }
-            Self::Confidential(pk) => write!(f, "{:02x}", pk),
+            Self::Confidential(commitment) => write!(f, "{}", commitment.serialize().as_hex()),
         }
     }
 }
@@ -184,7 +212,7 @@ impl Decodable for Nonce {
             }
             p if p == CONF_PREFIX_1 || p == CONF_PREFIX_2 => {
                 d.read_exact(&mut buf[1..])?;
-                Ok(Self::Confidential(ConfInner::from_slice(&buf)?))
+                Ok(Self::Confidential(NonceCommitment(buf)))
             }
             p => Err(encode::Error::InvalidConfidentialPrefix(p)),
         }
@@ -251,6 +279,59 @@ impl<'de> Deserialize<'de> for Nonce {
     }
 }
 
+/// Serialized the way `PublicKey` is: hex if human-readable, else a 33-tuple.
+#[cfg(feature = "serde")]
+impl Serialize for NonceCommitment {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+
+        if s.is_human_readable() {
+            return s.collect_str(&self.0.as_hex());
+        }
+        let mut tuple = s.serialize_tuple(CONFIDENTIAL_LEN)?;
+        for byte in &self.0 {
+            tuple.serialize_element(byte)?;
+        }
+        tuple.end()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for NonceCommitment {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, SeqAccess, Visitor};
+        struct BytesVisitor;
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = NonceCommitment;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("33 nonce bytes")
+            }
+
+            fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+                let bytes: [u8; CONFIDENTIAL_LEN] = hex::decode_to_array(v).map_err(E::custom)?;
+                NonceCommitment::from_slice(&bytes).map_err(E::custom)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = [0; CONFIDENTIAL_LEN];
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    *byte =
+                        access.next_element()?.ok_or_else(|| A::Error::invalid_length(i, &self))?;
+                }
+                NonceCommitment::from_slice(&bytes).map_err(A::Error::custom)
+            }
+        }
+
+        if d.is_human_readable() {
+            d.deserialize_str(BytesVisitor)
+        } else {
+            d.deserialize_tuple(CONFIDENTIAL_LEN, BytesVisitor)
+        }
+    }
+}
+
 encoding::encoder_newtype_exact! {
     /// Encoder for the [`Nonce`] type.
     #[derive(Clone, Debug)]
@@ -264,7 +345,8 @@ impl encoding::Encode for Nonce {
         Encoder::new(match *self {
             Self::Null => CommitmentEncoder::Null(0),
             Self::Explicit(ref id) => CommitmentEncoder::Explicit32(Some(1), id),
-            Self::Confidential(ref gen) => CommitmentEncoder::Explicit33(gen.serialize()),
+            Self::Confidential(ref commitment) =>
+                CommitmentEncoder::Explicit33(commitment.serialize()),
         })
     }
 }
@@ -302,9 +384,7 @@ decoder_state_machine! {
                 let mut bytes = [0; CONFIDENTIAL_LEN];
                 bytes[0] = prefix;
                 bytes[1..].copy_from_slice(&x_coord);
-                let gen = ConfInner::from_slice(&bytes)
-                    .map_err(DecoderErrorInner::InvalidCommitment)?;
-                Ok(DecoderInner::Done(Nonce::Confidential(gen)))
+                Ok(DecoderInner::Done(Nonce::Confidential(NonceCommitment(bytes))))
             }
         },
     });
@@ -317,8 +397,6 @@ decoder_state_machine! {
         InvalidConfidentialPrefix {
             prefix: u8,
         },
-        /// Malformed confidential commitment.
-        InvalidCommitment(bitcoin::secp256k1::Error),
     });
 }
 
@@ -336,7 +414,6 @@ impl fmt::Display for DecoderError {
                     prefix, CONF_PREFIX_1, CONF_PREFIX_2,
                 )
             }
-            Inner::InvalidCommitment(_) => f.write_str("failed to parse confidential commitment"),
         }
     }
 }
@@ -349,7 +426,6 @@ impl std::error::Error for DecoderError {
             Inner::DecodeExplicit(ref e) => Some(e),
             Inner::DecodeConfidential(ref e) => Some(e),
             Inner::InvalidConfidentialPrefix { .. } => None,
-            Inner::InvalidCommitment(ref e) => Some(e),
         }
     }
 }

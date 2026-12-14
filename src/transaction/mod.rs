@@ -2450,7 +2450,7 @@ mod tests {
         ];
 
         for (name, original_tx) in test_cases {
-            let psbt = PartiallySignedTransaction::from_tx(original_tx.clone());
+            let psbt = PartiallySignedTransaction::from_tx(original_tx.clone()).unwrap();
             let psbt_tx = psbt.extract_tx().unwrap();
             assert_eq!(original_tx, psbt_tx);
 
