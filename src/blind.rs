@@ -21,7 +21,7 @@ use std::{self, collections::BTreeMap, fmt};
 use secp256k1_zkp::{
     self,
     rand::{CryptoRng, RngCore},
-    PedersenCommitment, SecretKey, Tag, Tweak, Verification, ZERO_TWEAK,
+    PedersenCommitment, PublicKey, SecretKey, Tag, Tweak, Verification, ZERO_TWEAK,
 };
 use secp256k1_zkp::{Generator, Secp256k1, Signing};
 
@@ -890,10 +890,11 @@ impl TxOut {
             return Err(UnblindError::NotConfidential);
         };
 
-        let shared_secret = self
-            .nonce
-            .shared_secret(&blinding_key)
-            .ok_or(UnblindError::MissingNonce)?;
+        let shared_secret = match self.nonce.shared_secret(&blinding_key) {
+            Some(shared_secret) => shared_secret,
+            None if self.nonce.is_confidential() => return Err(UnblindError::InvalidNonce),
+            None => return Err(UnblindError::MissingNonce),
+        };
         let rangeproof = self
             .witness
             .rangeproof
@@ -936,6 +937,8 @@ pub enum UnblindError {
     NotConfidential,
     /// Transaction output does not have a nonce commitment.
     MissingNonce,
+    /// Transaction output nonce is not a valid public key.
+    InvalidNonce,
     /// Transaction output does not have a rangeproof.
     MissingRangeproof,
     /// Malformed rangeproof message.
@@ -948,6 +951,7 @@ impl fmt::Display for UnblindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
         match self {
             UnblindError::MissingNonce => write!(f, "missing nonce in txout"),
+            UnblindError::InvalidNonce => write!(f, "txout nonce is not a valid public key"),
             UnblindError::RangeProofMessage(_) => f.write_str("failed to parse message embedded in rangeproof"),
             UnblindError::Rewind(_) => f.write_str("failed to rewind rangeproof"),
             UnblindError::NotConfidential => write!(f, "cannot unblind non-confidential txout"),
@@ -960,6 +964,7 @@ impl std::error::Error for UnblindError {
     fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             UnblindError::MissingNonce => None,
+            UnblindError::InvalidNonce => None,
             UnblindError::RangeProofMessage(e) => Some(e),
             UnblindError::Rewind(e) => Some(e),
             UnblindError::NotConfidential => None,
@@ -1261,6 +1266,16 @@ impl Transaction {
         R: RngCore + CryptoRng,
         C: Signing,
     {
+        // Read every blinding key first, so a bad one fails before anything is blinded.
+        let blinders = self
+            .output
+            .iter()
+            .map(|out| match out.nonce.commitment() {
+                Some(c) if !out.is_fee() => PublicKey::from_slice(&c.serialize()).map(Some),
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| ConfidentialTxOutError::Upstream(secp256k1_zkp::Error::Upstream(e)))?;
         let mut blinds = BTreeMap::new();
         // Blinding Issuances unsupported
         for (i, txin) in self.input.iter_mut().enumerate() {
@@ -1308,7 +1323,7 @@ impl Transaction {
                 continue;
             }
 
-            let blinder = out.nonce.commitment().expect("Confidential");
+            let blinder = blinders[i].expect("Confidential");
             let address =
                 Address::from_script(&out.script_pubkey, Some(blinder), &AddressParams::ELEMENTS)
                     .ok_or(BlindError::InvalidAddress)?;
@@ -1341,7 +1356,7 @@ impl Transaction {
         // NLL block
         let (value, asset, spk, blinder) = {
             let out = &self.output[last_index];
-            let blinder = out.nonce.commitment().expect("Confidential");
+            let blinder = blinders[last_index].expect("Confidential");
             (
                 out.value.explicit().unwrap(),
                 out.asset.explicit().unwrap(),
@@ -1511,6 +1526,74 @@ mod tests {
             witness: TxOutWitness::default(),
         };
         tx.verify_tx_amt_proofs(&secp, &[spent_utxo]).unwrap();
+    }
+
+    #[test]
+    fn blind_nonce_not_on_curve() {
+        // x = 5 is not on the curve
+        let mut nonce = [0; 33];
+        nonce[0] = 0x02;
+        nonce[32] = 0x05;
+        let blinding_pk =
+            secp256k1_zkp::PublicKey::from_secret_key(SECP256K1, &SecretKey::new(&mut thread_rng()));
+        let out = TxOut {
+            asset: Asset::Explicit(AssetId::default()),
+            value: Value::Explicit(1),
+            nonce: Nonce::from(blinding_pk),
+            script_pubkey: Script::from_hex_no_prefix("0014d2bcde17e7744f6377466ca1bd35d212954674c8")
+                .unwrap(),
+            witness: TxOutWitness::default(),
+        };
+        // A bad nonce on the second output must fail before the first output is blinded.
+        let bad = TxOut { nonce: Nonce::from_commitment(&nonce).unwrap(), ..out.clone() };
+        let mut tx = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![],
+            output: vec![out, bad],
+        };
+        let spent = TxOutSecrets::new(
+            AssetId::default(),
+            AssetBlindingFactor::new(&mut thread_rng()),
+            2,
+            ValueBlindingFactor::new(&mut thread_rng()),
+        );
+        let original = tx.clone();
+        let res = tx.blind(&mut thread_rng(), SECP256K1, &[spent], false);
+        let bad_key = secp256k1_zkp::Error::Upstream(secp256k1_zkp::UpstreamError::InvalidPublicKey);
+        assert!(matches!(
+            res,
+            Err(BlindError::ConfidentialTxOutError(ConfidentialTxOutError::Upstream(e))) if e == bad_key
+        ));
+        assert_eq!(tx, original);
+    }
+
+    #[test]
+    fn unblind_nonce_not_on_curve() {
+        let sk = SecretKey::new(&mut thread_rng());
+        let pk = secp256k1_zkp::PublicKey::from_secret_key(SECP256K1, &sk);
+        let address = Address::p2wpkh(&PublicKey::new(pk), Some(pk), &AddressParams::ELEMENTS);
+        let spent = TxOutSecrets::new(
+            AssetId::default(),
+            AssetBlindingFactor::new(&mut thread_rng()),
+            10,
+            ValueBlindingFactor::new(&mut thread_rng()),
+        );
+        let (mut txout, ..) = TxOut::new_not_last_confidential(
+            &mut thread_rng(),
+            SECP256K1,
+            10,
+            &address,
+            AssetId::default(),
+            &[spent],
+        )
+        .unwrap();
+        // x = 5 is not on the curve
+        let mut nonce = [0; 33];
+        nonce[0] = 0x02;
+        nonce[32] = 0x05;
+        txout.nonce = Nonce::from_commitment(&nonce).unwrap();
+        assert!(matches!(txout.unblind(SECP256K1, sk), Err(UnblindError::InvalidNonce)));
     }
 
     #[test]
