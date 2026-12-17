@@ -24,7 +24,7 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 
 use crate::encode::{self, Encodable, Decodable};
 use crate::encoding;
-use crate::hashes::sha256d;
+use crate::hashes::{self, sha256d};
 use crate::Script;
 
 impl_sha256_midstate_wrapper! {
@@ -121,39 +121,24 @@ impl FullParams {
     /// The extra root commits to the consensus parameters unrelated to
     /// blocksigning: `fedpeg_program`, `fedpegscript` and `extension_space`.
     fn extra_root(&self) -> ElidedRoot {
-        fn serialize_hash<E: Encodable>(obj: &E) -> sha256d::Hash {
-            let mut engine = sha256d::Hash::engine();
-            obj.consensus_encode(&mut engine).expect("engines don't error");
-            sha256d::Hash::from_engine(engine)
-        }
-
         let leaves = [
-            serialize_hash(&self.fedpeg_program).to_byte_array(),
-            serialize_hash(&self.fedpegscript).to_byte_array(),
-            serialize_hash(&self.extension_space).to_byte_array(),
+            hashes::encode_to_hash::<_, sha256d::HashEngine>(self.fedpeg_program.as_script())
+                .to_byte_array(),
+            hashes::drain_to_hash::<_, sha256d::HashEngine>(
+                &mut encoding::PrefixedBytesEncoder::new(&self.fedpegscript),
+            )
+            .to_byte_array(),
+            hashes::drain_to_hash::<_, sha256d::HashEngine>(&mut ExtensionSpaceEncoder::new(
+                &self.extension_space,
+            ))
+            .to_byte_array(),
         ];
-        ElidedRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]))
+        ElidedRoot::from_midstate(crate::fast_merkle_root(&leaves))
     }
 
     /// Calculate the root of this [`FullParams`].
     pub fn calculate_root(&self) -> ParamsRoot {
-        fn serialize_hash<E: Encodable>(obj: &E) -> sha256d::Hash {
-            let mut engine = sha256d::Hash::engine();
-            obj.consensus_encode(&mut engine).expect("engines don't error");
-            sha256d::Hash::from_engine(engine)
-        }
-
-        let leaves = [
-            serialize_hash(&self.signblockscript).to_byte_array(),
-            serialize_hash(&self.signblock_witness_limit).to_byte_array(),
-        ];
-        let compact_root = crate::fast_merkle_root::fast_merkle_root(&leaves[..]);
-
-        let leaves = [
-            compact_root.to_parts().0,
-            self.extra_root().to_byte_array(),
-        ];
-        ParamsRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]))
+        calculate_params_root(&self.signblockscript, self.signblock_witness_limit, self.extra_root())
     }
 
     /// Turns parameters into compact parameters.
@@ -194,6 +179,24 @@ impl fmt::Debug for FullParams {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         self.fmt_debug(f, "FullParams")
     }
+}
+
+fn calculate_params_root(
+    signblockscript: &Script,
+    signblock_witness_limit: u32,
+    extra_root: ElidedRoot,
+) -> ParamsRoot {
+    let leaves = [
+        hashes::encode_to_hash::<_, sha256d::HashEngine>(signblockscript).to_byte_array(),
+        sha256d::Hash::hash(&signblock_witness_limit.to_le_bytes()).to_byte_array(),
+    ];
+    let compact_root = crate::fast_merkle_root(&leaves);
+
+    let leaves = [
+        compact_root.to_parts().0,
+        extra_root.to_byte_array(),
+    ];
+    ParamsRoot::from_midstate(crate::fast_merkle_root(&leaves))
 }
 
 /// An encoder for the length-prefixed `extension_space` of a [`FullParams`].
@@ -571,40 +574,15 @@ impl Params {
         }
     }
 
-    /// Return the `extra root` of this params.
-    /// The extra root commits to the consensus parameters unrelated to
-    /// blocksigning: `fedpeg_program`, `fedpegscript` and `extension_space`.
-    fn extra_root(&self) -> ElidedRoot {
-        match *self {
-            Params::Null => ElidedRoot::from_byte_array([0u8; 32]),
-            Params::Compact { ref elided_root, .. } => *elided_root,
-            Params::Full(ref f) => f.extra_root(),
-        }
-    }
-
     /// Calculate the root of this [Params].
     pub fn calculate_root(&self) -> ParamsRoot {
-        fn serialize_hash<E: Encodable>(obj: &E) -> sha256d::Hash {
-            let mut engine = sha256d::Hash::engine();
-            obj.consensus_encode(&mut engine).expect("engines don't error");
-            sha256d::Hash::from_engine(engine)
+        match *self {
+            Self::Null => ParamsRoot::from_byte_array([0u8; 32]),
+            Self::Compact { ref signblockscript, signblock_witness_limit, elided_root } => {
+                calculate_params_root(signblockscript, signblock_witness_limit, elided_root)
+            }
+            Self::Full(ref f) => f.calculate_root(),
         }
-
-        if self.is_null() {
-            return ParamsRoot::from_byte_array([0u8; 32]);
-        }
-
-        let leaves = [
-            serialize_hash(self.signblockscript().unwrap()).to_byte_array(),
-            serialize_hash(&self.signblock_witness_limit().unwrap()).to_byte_array(),
-        ];
-        let compact_root = ElidedRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]));
-
-        let leaves = [
-            compact_root.to_byte_array(),
-            self.extra_root().to_byte_array(),
-        ];
-        ParamsRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]))
     }
 
     /// Get the full params when this params are full.
@@ -1169,7 +1147,6 @@ mod tests {
         let params = Params::Full(full.clone());
         assert_eq!(params.full(), Some(&full));
         assert_eq!(params.clone().into_full(), Some(full.clone()));
-        assert_eq!(params.extra_root(), extra_root);
         assert_eq!(params.calculate_root(), root);
 
         assert_eq!(
@@ -1184,7 +1161,6 @@ mod tests {
         );
         assert_eq!(compact.calculate_root(), full.calculate_root());
         assert_eq!(compact.elided_root(), Some(&extra_root));
-        assert_eq!(compact.extra_root(), extra_root);
     }
 
     #[cfg(feature = "serde")]
