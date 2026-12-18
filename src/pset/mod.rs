@@ -77,7 +77,9 @@ impl Default for PartiallySignedTransaction {
 
 impl PartiallySignedTransaction {
     /// Create a new PSET from a raw transaction
-    pub fn from_tx(tx: Transaction) -> Self {
+    ///
+    /// Fails if an output has a confidential nonce that is not a valid public key.
+    pub fn from_tx(tx: Transaction) -> Result<Self, Error> {
         let global = Global {
             tx_data: GlobalTxData {
                 output_count: tx.output.len(),
@@ -94,8 +96,8 @@ impl PartiallySignedTransaction {
             .output
             .into_iter()
             .map(Output::from_txout)
-            .collect();
-        Self { global, inputs, outputs }
+            .collect::<Result<_, _>>()?;
+        Ok(Self { global, inputs, outputs })
     }
     /// Create a `PartiallySignedTransaction` with zero inputs
     /// zero outputs with a version 2 and tx version 2
@@ -540,8 +542,9 @@ impl PartiallySignedTransaction {
                 self.outputs[i].amount_comm = txout.value.commitment();
                 self.outputs[i].asset_comm = txout.asset.commitment();
                 self.outputs[i].ecdh_pubkey =
-                    txout.nonce.commitment().map(|pk| bitcoin::PublicKey {
-                        inner: pk,
+                    txout.nonce.commitment().map(|c| bitcoin::PublicKey {
+                        inner: secp256k1_zkp::PublicKey::from_slice(&c.serialize())
+                            .expect("blinding makes a valid nonce"),
                         compressed: true,
                     });
                 let asset_id = self.outputs[i]
@@ -693,8 +696,9 @@ impl PartiallySignedTransaction {
             self.outputs[last_out_index].amount_comm = value_commitment.commitment();
             self.outputs[last_out_index].asset_comm = out_asset_commitment.commitment();
             self.outputs[last_out_index].ecdh_pubkey =
-                nonce.commitment().map(|pk| bitcoin::PublicKey {
-                    inner: pk,
+                nonce.commitment().map(|c| bitcoin::PublicKey {
+                    inner: secp256k1_zkp::PublicKey::from_slice(&c.serialize())
+                        .expect("blinding makes a valid nonce"),
                     compressed: true,
                 });
             let asset_id = self.outputs[last_out_index]
@@ -807,7 +811,7 @@ mod tests {
     fn tx_pset_rtt(tx_hex: &str) {
         let tx: Transaction =
             encode::deserialize(&hex::decode_to_vec(tx_hex).unwrap()).unwrap();
-        let pset = PartiallySignedTransaction::from_tx(tx);
+        let pset = PartiallySignedTransaction::from_tx(tx).unwrap();
         let rtt_tx_hex = encode::serialize_hex(&pset.extract_tx().unwrap());
         assert_eq!(tx_hex, rtt_tx_hex);
         let pset_rtt_hex = encode::serialize_hex(&pset);
@@ -985,7 +989,7 @@ mod tests {
         assert!(txin.is_pegin());
         assert_eq!(txin.previous_output.vout & ((1 << 30) | (1 << 31)), 0);
 
-        let pset = PartiallySignedTransaction::from_tx(tx.clone());
+        let pset = PartiallySignedTransaction::from_tx(tx.clone()).unwrap();
         // The PSET representation carries the flag in the index...
         assert_eq!(
             pset.inputs()[0].previous_output_index,
@@ -1017,6 +1021,24 @@ mod tests {
         let mut flagged = extracted.clone();
         flagged.input[0].previous_output.vout |= 1 << 30;
         assert_ne!(sighash(&flagged), sighash(&extracted));
+    }
+
+    #[test]
+    fn tx_with_nonce_not_on_curve() {
+        // x = 5 is not on the curve
+        let mut nonce = [0; 33];
+        nonce[0] = 0x02;
+        nonce[32] = 0x05;
+        let nonce = confidential::Nonce::from_commitment(&nonce).unwrap();
+        let tx = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut { nonce, ..Default::default() }],
+        };
+        let bytes = encode::serialize(&tx);
+        assert_eq!(encode::deserialize::<Transaction>(&bytes).unwrap(), tx);
+        assert_eq!(PartiallySignedTransaction::from_tx(tx), Err(Error::InvalidOutputNonce));
     }
 
     #[test]

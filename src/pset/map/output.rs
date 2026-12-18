@@ -197,7 +197,9 @@ impl Output {
     /// be receiver blinding key.
     /// This is to be used when the txout is not blinded. This sets
     /// the blinding key from the txout nonce
-    pub fn from_txout(txout: TxOut) -> Self {
+    ///
+    /// Fails if the nonce is confidential but not a valid public key.
+    pub fn from_txout(txout: TxOut) -> Result<Self, Error> {
         let mut rv = Self::default();
         match txout.value {
             confidential::Value::Null => {}
@@ -209,13 +211,19 @@ impl Output {
             confidential::Asset::Explicit(x) => rv.asset = Some(x),
             confidential::Asset::Confidential(comm) => rv.asset_comm = Some(comm),
         }
+        let nonce = txout
+            .nonce
+            .commitment()
+            .map(|c| secp256k1_zkp::PublicKey::from_slice(&c.serialize()))
+            .transpose()
+            .map_err(|_| Error::InvalidOutputNonce)?;
         if txout.is_partially_blinded() {
-            rv.ecdh_pubkey = txout.nonce.commitment().map(|pk| PublicKey {
+            rv.ecdh_pubkey = nonce.map(|pk| PublicKey {
                 inner: pk,
                 compressed: true, // always serialize none as compressed pk
             });
         } else {
-            rv.blinding_key = txout.nonce.commitment().map(|pk| PublicKey {
+            rv.blinding_key = nonce.map(|pk| PublicKey {
                 inner: pk,
                 compressed: true, // always serialize none as compressed pk
             });
@@ -231,7 +239,7 @@ impl Output {
         } else {
             Some(txout.witness.surjection_proof)
         };
-        rv
+        Ok(rv)
     }
 
     /// Create a txout from self
@@ -601,7 +609,7 @@ mod tests {
             encode::deserialize(&hex::decode_to_vec(tx_hex).unwrap()).unwrap();
         assert!(tx.output.iter().all(|o| o.witness.is_empty()), "fixture must be unblinded");
 
-        let pset = PartiallySignedTransaction::from_tx(tx);
+        let pset = PartiallySignedTransaction::from_tx(tx).unwrap();
         for (i, out) in pset.outputs().iter().enumerate() {
             assert!(
                 out.value_rangeproof.is_none(),

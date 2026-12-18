@@ -168,7 +168,7 @@ fn main() {
     let dest_btc_txout = TxOut {
         asset: confidential::Asset::Explicit(btc_txout_secrets.sec.asset),
         value: confidential::Value::Explicit(dest_btc_amt),
-        nonce: confidential::Nonce::Confidential(dest_btc_blind_pk.inner),
+        nonce: confidential::Nonce::from(dest_btc_blind_pk.inner),
         script_pubkey: Script::new_v0_wsh(&dest_btc_wsh),
         witness: TxOutWitness::default(),
     };
@@ -185,7 +185,7 @@ fn main() {
     let change_btc_txout = TxOut {
         asset: confidential::Asset::Explicit(btc_txout_secrets.sec.asset),
         value: confidential::Value::Explicit(change_amt),
-        nonce: confidential::Nonce::Confidential(change_btc_blind_pk.inner),
+        nonce: confidential::Nonce::from(change_btc_blind_pk.inner),
         script_pubkey: Script::new_v0_wsh(&change_btc_wsh),
         witness: TxOutWitness::default(),
     };
@@ -193,9 +193,9 @@ fn main() {
     // Create the fee txout
     let btc_fees_txout = TxOut::new_fee(btc_fees_amt, btc_txout_secrets.sec.asset);
 
-    pset.add_output(pset::Output::from_txout(dest_btc_txout));
-    pset.add_output(pset::Output::from_txout(change_btc_txout));
-    pset.add_output(pset::Output::from_txout(btc_fees_txout));
+    pset.add_output(pset::Output::from_txout(dest_btc_txout).unwrap());
+    pset.add_output(pset::Output::from_txout(change_btc_txout).unwrap());
+    pset.add_output(pset::Output::from_txout(btc_fees_txout).unwrap());
 
     // Mark owned outputs for blinding later
     // This tells that person that controls input zero is responsible for
@@ -230,7 +230,7 @@ fn main() {
     let dest_asset_txout = TxOut {
         asset: confidential::Asset::Explicit(asset_txout_secrets.sec.asset),
         value: confidential::Value::Explicit(dest_asset_amt),
-        nonce: confidential::Nonce::Confidential(dest_asset_blind_pk.inner),
+        nonce: confidential::Nonce::from(dest_asset_blind_pk.inner),
         script_pubkey: Script::new_v0_wsh(&dest_asset_wsh),
         witness: TxOutWitness::default(),
     };
@@ -246,14 +246,14 @@ fn main() {
     let change_asset_txout = TxOut {
         asset: confidential::Asset::Explicit(asset_txout_secrets.sec.asset),
         value: confidential::Value::Explicit(change_asset_amt),
-        nonce: confidential::Nonce::Confidential(change_asset_blind_pk.inner),
+        nonce: confidential::Nonce::from(change_asset_blind_pk.inner),
         script_pubkey: Script::new_v0_wsh(&change_asset_wsh),
         witness: TxOutWitness::default(),
     };
 
     // Add the outputs
-    pset.add_output(pset::Output::from_txout(dest_asset_txout));
-    pset.add_output(pset::Output::from_txout(change_asset_txout));
+    pset.add_output(pset::Output::from_txout(dest_asset_txout).unwrap());
+    pset.add_output(pset::Output::from_txout(change_asset_txout).unwrap());
 
     // This tells that person that controls input index one is responsible for
     // blinding outputs 3, 4.

@@ -35,6 +35,7 @@ pub use self::asset::{
 };
 pub use self::nonce::{
     Decoder as NonceDecoder, DecoderError as NonceDecoderError, Encoder as NonceEncoder, Nonce,
+    NonceCommitment,
 };
 pub use self::range_proof::{
     Decoder as RangeProofDecoder, DecoderError as RangeProofDecoderError,
@@ -346,6 +347,38 @@ mod tests {
         commitment[0] = 42;
         assert!(Nonce::from_commitment(&commitment[..]).is_err());
         assert_eq!(encoding::encode_to_vec(&x), NONCE_COMMITMENT1);
+    }
+
+    #[test]
+    fn nonce_not_on_curve() {
+        // Elements only checks the prefix and length of a nonce. x = 5 is not on the curve.
+        let mut bytes = [0; 33];
+        bytes[0] = 0x02;
+        bytes[32] = 0x05;
+
+        let nonce: Nonce = encode::deserialize(&bytes).unwrap();
+        assert_eq!(encoding::decode_from_slice(&bytes), Ok(nonce));
+        assert_eq!(Nonce::from_commitment(&bytes).unwrap(), nonce);
+        assert_eq!(encode::serialize(&nonce), bytes);
+        assert_eq!(encoding::encode_to_vec(&nonce), bytes);
+
+        let sk = secp256k1_zkp::SecretKey::from_slice(&[1; 32]).unwrap();
+        assert_eq!(nonce.shared_secret(&sk), None);
+    }
+
+    #[test]
+    fn nonce_commitment_checks_prefix() {
+        for prefix in 0..=255u8 {
+            let commitment = NonceCommitment::from_slice(&[prefix; 33]);
+            assert_eq!(commitment.is_ok(), prefix == 2 || prefix == 3, "prefix {}", prefix);
+        }
+        assert_eq!(NonceCommitment::from_slice(&[3; 33]).unwrap().serialize(), [3; 33]);
+        assert!(NonceCommitment::from_slice(&[2; 32]).is_err());
+        assert!(NonceCommitment::from_slice(&[2; 34]).is_err());
+        #[cfg(feature = "serde")]
+        assert!(
+            serde_json::from_str::<NonceCommitment>(&format!("\"04{}\"", "01".repeat(32))).is_err()
+        );
     }
 
     #[cfg(feature = "serde")]
