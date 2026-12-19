@@ -220,6 +220,10 @@ pub enum PsetBlindError {
     InputSecretsOutOfBounds(usize),
     /// Input secrets do not open the commitments of the input's witness utxo
     InputSecretsMismatch(usize),
+    /// Blinding mode given for an output which this blinder does not blind
+    UnusedBlindingMode(usize),
+    /// Atleast one output should have its value blinded
+    NoValueBlindedOutput,
 }
 
 impl fmt::Display for PsetBlindError {
@@ -269,6 +273,12 @@ impl fmt::Display for PsetBlindError {
             }
             PsetBlindError::InputSecretsMismatch(i) => {
                 write!(f, "Secrets for input index {} do not open its witness utxo", i)
+            }
+            PsetBlindError::UnusedBlindingMode(i) => {
+                write!(f, "Blinding mode given for output index {}, which this blinder does not blind", i)
+            }
+            PsetBlindError::NoValueBlindedOutput => {
+                write!(f, "Atleast one output should have its value blinded")
             }
         }
     }
