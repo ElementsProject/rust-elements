@@ -182,7 +182,7 @@ fn taproot_spend_test(
         // set the nNonce as some confidential key to mark the output for blinding
         let sk = secp256k1_zkp::SecretKey::new(&mut thread_rng());
         let pk = secp256k1_zkp::PublicKey::from_secret_key(secp, &sk);
-        tx.output[0].nonce = confidential::Nonce::Confidential(pk);
+        tx.output[0].nonce = confidential::Nonce::from(pk);
         tx.blind(
             &mut thread_rng(),
             secp,
