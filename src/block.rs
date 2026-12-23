@@ -718,6 +718,14 @@ mod tests {
         }
     }
 
+    fn check_dynafed_params_encoding(header: &BlockHeader) {
+        for params in [header.dynafed_current().unwrap(), header.dynafed_proposed().unwrap()] {
+            let bytes = encode::serialize(params);
+            assert_eq!(crate::encoding::encode_to_vec(params), bytes);
+            assert_eq!(crate::encoding::decode_from_slice::<dynafed::Params>(&bytes).unwrap(), *params);
+        }
+    }
+
     #[test]
     fn dynafed_block() {
         // Copied from elements RPC during a functionary integration test run
@@ -738,6 +746,7 @@ mod tests {
         } else {
             panic!("No dynafed params");
         }
+        check_dynafed_params_encoding(&block.header);
 
         assert_eq!(
             block.block_hash().to_string(),
@@ -789,6 +798,7 @@ mod tests {
         } else {
             panic!("No dynafed params");
         }
+        check_dynafed_params_encoding(&block.header);
         assert_eq!(
             block.block_hash().to_string(),
             "e9a5176b1690a448f76fb691ab4d516e60e13a6e7a49454c62dbf0d611ffcce7"

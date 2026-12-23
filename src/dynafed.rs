@@ -23,7 +23,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde::ser::{SerializeSeq, SerializeStruct};
 
 use crate::encode::{self, Encodable, Decodable};
-use crate::hashes::sha256d;
+use crate::encoding;
+use crate::hashes::{self, sha256d};
 use crate::Script;
 
 impl_sha256_midstate_wrapper! {
@@ -120,39 +121,24 @@ impl FullParams {
     /// The extra root commits to the consensus parameters unrelated to
     /// blocksigning: `fedpeg_program`, `fedpegscript` and `extension_space`.
     fn extra_root(&self) -> ElidedRoot {
-        fn serialize_hash<E: Encodable>(obj: &E) -> sha256d::Hash {
-            let mut engine = sha256d::Hash::engine();
-            obj.consensus_encode(&mut engine).expect("engines don't error");
-            sha256d::Hash::from_engine(engine)
-        }
-
         let leaves = [
-            serialize_hash(&self.fedpeg_program).to_byte_array(),
-            serialize_hash(&self.fedpegscript).to_byte_array(),
-            serialize_hash(&self.extension_space).to_byte_array(),
+            hashes::encode_to_hash::<_, sha256d::HashEngine>(self.fedpeg_program.as_script())
+                .to_byte_array(),
+            hashes::drain_to_hash::<_, sha256d::HashEngine>(
+                &mut encoding::PrefixedBytesEncoder::new(&self.fedpegscript),
+            )
+            .to_byte_array(),
+            hashes::drain_to_hash::<_, sha256d::HashEngine>(&mut ExtensionSpaceEncoder::new(
+                &self.extension_space,
+            ))
+            .to_byte_array(),
         ];
-        ElidedRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]))
+        ElidedRoot::from_midstate(crate::fast_merkle_root(&leaves))
     }
 
     /// Calculate the root of this [`FullParams`].
     pub fn calculate_root(&self) -> ParamsRoot {
-        fn serialize_hash<E: Encodable>(obj: &E) -> sha256d::Hash {
-            let mut engine = sha256d::Hash::engine();
-            obj.consensus_encode(&mut engine).expect("engines don't error");
-            sha256d::Hash::from_engine(engine)
-        }
-
-        let leaves = [
-            serialize_hash(&self.signblockscript).to_byte_array(),
-            serialize_hash(&self.signblock_witness_limit).to_byte_array(),
-        ];
-        let compact_root = crate::fast_merkle_root::fast_merkle_root(&leaves[..]);
-
-        let leaves = [
-            compact_root.to_parts().0,
-            self.extra_root().to_byte_array(),
-        ];
-        ParamsRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]))
+        calculate_params_root(&self.signblockscript, self.signblock_witness_limit, self.extra_root())
     }
 
     /// Turns parameters into compact parameters.
@@ -192,6 +178,257 @@ impl FullParams {
 impl fmt::Debug for FullParams {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         self.fmt_debug(f, "FullParams")
+    }
+}
+
+fn calculate_params_root(
+    signblockscript: &Script,
+    signblock_witness_limit: u32,
+    extra_root: ElidedRoot,
+) -> ParamsRoot {
+    let leaves = [
+        hashes::encode_to_hash::<_, sha256d::HashEngine>(signblockscript).to_byte_array(),
+        sha256d::Hash::hash(&signblock_witness_limit.to_le_bytes()).to_byte_array(),
+    ];
+    let compact_root = crate::fast_merkle_root(&leaves);
+
+    let leaves = [
+        compact_root.to_parts().0,
+        extra_root.to_byte_array(),
+    ];
+    ParamsRoot::from_midstate(crate::fast_merkle_root(&leaves))
+}
+
+/// An encoder for the length-prefixed `extension_space` of a [`FullParams`].
+#[derive(Clone, Debug)]
+struct ExtensionSpaceEncoder<'e> {
+    items: core::slice::Iter<'e, Vec<u8>>,
+    prefix: Option<encoding::CompactSizeEncoder>,
+    bytes: &'e [u8],
+}
+
+impl<'e> ExtensionSpaceEncoder<'e> {
+    fn new(items: &'e [Vec<u8>]) -> Self {
+        Self {
+            items: items.iter(),
+            prefix: Some(encoding::CompactSizeEncoder::new(items.len())),
+            bytes: &[],
+        }
+    }
+}
+
+impl encoding::Encoder for ExtensionSpaceEncoder<'_> {
+    fn current_chunk(&self) -> &[u8] {
+        self.prefix.as_ref().map_or(self.bytes, encoding::Encoder::current_chunk)
+    }
+
+    fn advance(&mut self) -> encoding::EncoderStatus {
+        use encoding::EncoderStatus::{Finished, HasMore};
+
+        if let Some(ref mut prefix) = self.prefix {
+            if prefix.advance().has_more() {
+                return HasMore;
+            }
+            self.prefix = None;
+            if !self.bytes.is_empty() {
+                return HasMore;
+            }
+        }
+
+        let Some(item) = self.items.next() else {
+            self.bytes = &[];
+            return Finished;
+        };
+        self.prefix = Some(encoding::CompactSizeEncoder::new(item.len()));
+        self.bytes = item;
+        HasMore
+    }
+}
+
+impl encoding::ExactSizeEncoder for ExtensionSpaceEncoder<'_> {
+    fn len(&self) -> usize {
+        let prefix_len = self.prefix.as_ref().map_or(0, encoding::ExactSizeEncoder::len);
+        let items_len = self
+            .items
+            .clone()
+            .map(|item| encoding::CompactSizeEncoder::encoded_size(item.len()) + item.len())
+            .sum::<usize>();
+        prefix_len + self.bytes.len() + items_len
+    }
+}
+
+type FullParamsEncoderInner<'e> = encoding::Encoder2<
+    encoding::Encoder4<
+        crate::script::ScriptEncoder<'e>,
+        encoding::ArrayEncoder<4>,
+        bitcoin::blockdata::script::ScriptEncoder<'e>,
+        encoding::PrefixedBytesEncoder<'e>,
+    >,
+    ExtensionSpaceEncoder<'e>,
+>;
+
+/// Encoder for the [`FullParams`] type.
+#[derive(Clone, Debug)]
+pub struct FullParamsEncoder<'e> {
+    inner: FullParamsEncoderInner<'e>,
+    // The last chunk stays counted once finished, as `EncoderByteIter::len` expects.
+    remaining: usize,
+}
+
+impl<'e> FullParamsEncoder<'e> {
+    fn new(inner: FullParamsEncoderInner<'e>) -> Self {
+        use encoding::ExactSizeEncoder as _;
+        let remaining = inner.len();
+        Self { inner, remaining }
+    }
+}
+
+impl encoding::Encoder for FullParamsEncoder<'_> {
+    fn current_chunk(&self) -> &[u8] {
+        self.inner.current_chunk()
+    }
+
+    fn advance(&mut self) -> encoding::EncoderStatus {
+        let consumed = self.inner.current_chunk().len();
+        let status = self.inner.advance();
+        if status.has_more() {
+            self.remaining -= consumed;
+        }
+        status
+    }
+}
+
+impl encoding::ExactSizeEncoder for FullParamsEncoder<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl encoding::Encode for FullParams {
+    type Encoder<'e> = FullParamsEncoder<'e>;
+
+    fn encoder(&self) -> Self::Encoder<'_> {
+        FullParamsEncoder::new(encoding::Encoder2::new(
+            encoding::Encoder4::new(
+                self.signblockscript.encoder(),
+                encoding::ArrayEncoder::without_length_prefix(
+                    self.signblock_witness_limit.to_le_bytes(),
+                ),
+                self.fedpeg_program.encoder(),
+                encoding::PrefixedBytesEncoder::new(&self.fedpegscript),
+            ),
+            ExtensionSpaceEncoder::new(&self.extension_space),
+        ))
+    }
+}
+
+struct ExtensionSpaceItem(Vec<u8>);
+
+#[derive(Default)]
+struct ExtensionSpaceItemDecoder(encoding::ByteVecDecoder);
+
+impl encoding::Decoder for ExtensionSpaceItemDecoder {
+    type Output = ExtensionSpaceItem;
+    type Error = encoding::ByteVecDecoderError;
+
+    fn push_bytes(
+        &mut self,
+        bytes: &mut &[u8],
+    ) -> Result<encoding::DecoderStatus, Self::Error> {
+        self.0.push_bytes(bytes)
+    }
+
+    fn end(self) -> Result<Self::Output, Self::Error> {
+        self.0.end().map(ExtensionSpaceItem)
+    }
+
+    fn read_limit(&self) -> usize {
+        self.0.read_limit()
+    }
+}
+
+impl encoding::Decode for ExtensionSpaceItem {
+    type Decoder = ExtensionSpaceItemDecoder;
+}
+
+type FullFieldsDecoder = encoding::Decoder4<
+    crate::script::ScriptDecoder,
+    encoding::ArrayDecoder<4>,
+    bitcoin::blockdata::script::ScriptBufDecoder,
+    encoding::ByteVecDecoder,
+>;
+
+decoder_state_machine! {
+    /// Decoder for the [`FullParams`] type.
+    ///
+    /// Note that `extension_space` uses [`encoding::VecDecoder`]'s platform-independent
+    /// 4,000,000-element limit (matching [`crate::TransactionDecoder`]), rather than legacy
+    /// [`Decodable`]'s architecture-dependent `MAX_VEC_SIZE / size_of::<Vec<u8>>()` cap.
+    pub struct FullParamsDecoder(enum FullParamsDecoderInner {
+        Done(FullParams),
+        Errored,
+        Fields {
+            decoder: FullFieldsDecoder,
+            => transition_fields(fields, ...) -> Result {
+                Ok(FullParamsDecoderInner::ExtensionSpace {
+                    decoder: encoding::VecDecoder::default(),
+                    fields,
+                })
+            }
+        },
+        ExtensionSpace {
+            decoder: encoding::VecDecoder<ExtensionSpaceItem>,
+            fields: <FullFieldsDecoder as encoding::Decoder>::Output
+            => transition_extension_space(items, ...) -> Result {
+                let (signblockscript, limit, fedpeg_program, fedpegscript) = fields;
+                Ok(FullParamsDecoderInner::Done(FullParams::new(
+                    signblockscript,
+                    u32::from_le_bytes(limit),
+                    fedpeg_program,
+                    fedpegscript,
+                    items.into_iter().map(|item| item.0).collect(),
+                )))
+            }
+        },
+    });
+
+    /// Decoder error for the [`FullParams`] type.
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub struct FullParamsDecoderError(enum FullParamsDecoderErrorInner {
+        [macro-inserted decoder variants]
+    });
+}
+
+impl Default for FullParamsDecoder {
+    fn default() -> Self {
+        Self(FullParamsDecoderInner::Fields { decoder: FullFieldsDecoder::default() })
+    }
+}
+
+impl fmt::Display for FullParamsDecoderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use encoding::Decoder4Error as Dec4;
+        use FullParamsDecoderErrorInner as Inner;
+        match self.0 {
+            Inner::Fields(Dec4::First(_)) => f.write_str("failed to decode signblockscript"),
+            Inner::Fields(Dec4::Second(_)) => {
+                f.write_str("failed to decode signblock_witness_limit")
+            }
+            Inner::Fields(Dec4::Third(_)) => f.write_str("failed to decode fedpeg_program"),
+            Inner::Fields(Dec4::Fourth(_)) => f.write_str("failed to decode fedpegscript"),
+            Inner::ExtensionSpace(_) => f.write_str("failed to decode extension_space"),
+        }
+    }
+}
+
+impl std::error::Error for FullParamsDecoderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        use FullParamsDecoderErrorInner as Inner;
+        match self.0 {
+            Inner::Fields(ref e) => e.source(),
+            Inner::ExtensionSpace(ref e) => Some(e),
+        }
     }
 }
 
@@ -337,40 +574,15 @@ impl Params {
         }
     }
 
-    /// Return the `extra root` of this params.
-    /// The extra root commits to the consensus parameters unrelated to
-    /// blocksigning: `fedpeg_program`, `fedpegscript` and `extension_space`.
-    fn extra_root(&self) -> ElidedRoot {
-        match *self {
-            Params::Null => ElidedRoot::from_byte_array([0u8; 32]),
-            Params::Compact { ref elided_root, .. } => *elided_root,
-            Params::Full(ref f) => f.extra_root(),
-        }
-    }
-
     /// Calculate the root of this [Params].
     pub fn calculate_root(&self) -> ParamsRoot {
-        fn serialize_hash<E: Encodable>(obj: &E) -> sha256d::Hash {
-            let mut engine = sha256d::Hash::engine();
-            obj.consensus_encode(&mut engine).expect("engines don't error");
-            sha256d::Hash::from_engine(engine)
+        match *self {
+            Self::Null => ParamsRoot::from_byte_array([0u8; 32]),
+            Self::Compact { ref signblockscript, signblock_witness_limit, elided_root } => {
+                calculate_params_root(signblockscript, signblock_witness_limit, elided_root)
+            }
+            Self::Full(ref f) => f.calculate_root(),
         }
-
-        if self.is_null() {
-            return ParamsRoot::from_byte_array([0u8; 32]);
-        }
-
-        let leaves = [
-            serialize_hash(self.signblockscript().unwrap()).to_byte_array(),
-            serialize_hash(&self.signblock_witness_limit().unwrap()).to_byte_array(),
-        ];
-        let compact_root = ElidedRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]));
-
-        let leaves = [
-            compact_root.to_byte_array(),
-            self.extra_root().to_byte_array(),
-        ];
-        ParamsRoot::from_midstate(crate::fast_merkle_root::fast_merkle_root(&leaves[..]))
     }
 
     /// Get the full params when this params are full.
@@ -606,6 +818,192 @@ impl Serialize for Params {
     }
 }
 
+/// Encoder for the [`Params`] type.
+#[derive(Clone, Debug)]
+pub struct ParamsEncoder<'e> {
+    inner: ParamsEncoderInner<'e>,
+    // The last chunk stays counted once finished, as `EncoderByteIter::len` expects.
+    remaining: usize,
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+enum ParamsEncoderInner<'e> {
+    Null(encoding::ArrayEncoder<1>),
+    Compact(encoding::Encoder4<
+        encoding::ArrayEncoder<1>,
+        crate::script::ScriptEncoder<'e>,
+        encoding::ArrayEncoder<4>,
+        encoding::ArrayRefEncoder<'e, 32>,
+    >),
+    Full(encoding::Encoder2<encoding::ArrayEncoder<1>, FullParamsEncoder<'e>>),
+}
+
+impl<'e> ParamsEncoder<'e> {
+    fn new(inner: ParamsEncoderInner<'e>) -> Self {
+        use encoding::ExactSizeEncoder as _;
+        use ParamsEncoderInner as Inner;
+        let remaining = match inner {
+            Inner::Null(ref enc) => enc.len(),
+            Inner::Compact(ref enc) => enc.len(),
+            Inner::Full(ref enc) => enc.len(),
+        };
+        Self { inner, remaining }
+    }
+}
+
+impl encoding::Encoder for ParamsEncoder<'_> {
+    fn current_chunk(&self) -> &[u8] {
+        use ParamsEncoderInner as Inner;
+        match self.inner {
+            Inner::Null(ref enc) => enc.current_chunk(),
+            Inner::Compact(ref enc) => enc.current_chunk(),
+            Inner::Full(ref enc) => enc.current_chunk(),
+        }
+    }
+
+    fn advance(&mut self) -> encoding::EncoderStatus {
+        use ParamsEncoderInner as Inner;
+        let consumed = self.current_chunk().len();
+        let status = match self.inner {
+            Inner::Null(ref mut enc) => enc.advance(),
+            Inner::Compact(ref mut enc) => enc.advance(),
+            Inner::Full(ref mut enc) => enc.advance(),
+        };
+        if status.has_more() {
+            self.remaining -= consumed;
+        }
+        status
+    }
+}
+
+impl encoding::ExactSizeEncoder for ParamsEncoder<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl encoding::Encode for Params {
+    type Encoder<'e> = ParamsEncoder<'e>;
+
+    fn encoder(&self) -> Self::Encoder<'_> {
+        use ParamsEncoderInner as Inner;
+        ParamsEncoder::new(match *self {
+            Self::Null => Inner::Null(encoding::ArrayEncoder::without_length_prefix([0])),
+            Self::Compact { ref signblockscript, signblock_witness_limit, ref elided_root } => {
+                Inner::Compact(encoding::Encoder4::new(
+                    encoding::ArrayEncoder::without_length_prefix([1]),
+                    signblockscript.encoder(),
+                    encoding::ArrayEncoder::without_length_prefix(
+                        signblock_witness_limit.to_le_bytes(),
+                    ),
+                    encoding::ArrayRefEncoder::without_length_prefix(elided_root.as_byte_array()),
+                ))
+            }
+            Self::Full(ref f) => Inner::Full(encoding::Encoder2::new(
+                encoding::ArrayEncoder::without_length_prefix([2]),
+                f.encoder(),
+            )),
+        })
+    }
+}
+
+type CompactDecoder = encoding::Decoder3<
+    crate::script::ScriptDecoder,
+    encoding::ArrayDecoder<4>,
+    encoding::ArrayDecoder<32>,
+>;
+
+decoder_state_machine! {
+    /// Decoder for the [`Params`] type.
+    pub struct ParamsDecoder(enum ParamsDecoderInner {
+        Done(Params),
+        Errored,
+        DecodeType {
+            decoder: encoding::ArrayDecoder<1>,
+            => transition_decode_type(tag, ...) -> Result {
+                match tag {
+                    [0] => Ok(ParamsDecoderInner::Done(Params::Null)),
+                    [1] => Ok(ParamsDecoderInner::Compact {
+                        decoder: CompactDecoder::default(),
+                    }),
+                    [2] => Ok(ParamsDecoderInner::Full {
+                        decoder: FullParamsDecoder::default(),
+                    }),
+                    [tag] => Err(ParamsDecoderErrorInner::InvalidType { tag }),
+                }
+            }
+        },
+        Compact {
+            decoder: CompactDecoder,
+            => transition_compact(output, ...) -> Result {
+                let (signblockscript, limit, root) = output;
+                Ok(ParamsDecoderInner::Done(Params::Compact {
+                    signblockscript,
+                    signblock_witness_limit: u32::from_le_bytes(limit),
+                    elided_root: ElidedRoot::from_byte_array(root),
+                }))
+            }
+        },
+        Full {
+            decoder: FullParamsDecoder,
+            => transition_full(full, ...) -> Result {
+                Ok(ParamsDecoderInner::Done(Params::Full(full)))
+            }
+        },
+    });
+
+    /// Decoder error for the [`Params`] type.
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub struct ParamsDecoderError(enum ParamsDecoderErrorInner {
+        [macro-inserted decoder variants]
+        /// Encountered a serialize type tag other than 0, 1, or 2.
+        InvalidType { tag: u8 },
+    });
+}
+
+impl Default for ParamsDecoder {
+    fn default() -> Self {
+        Self(ParamsDecoderInner::DecodeType { decoder: encoding::ArrayDecoder::new() })
+    }
+}
+
+impl fmt::Display for ParamsDecoderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use encoding::Decoder3Error as Dec3;
+        use ParamsDecoderErrorInner as Inner;
+        match self.0 {
+            Inner::DecodeType(_) => f.write_str("failed to decode dynafed parameters type"),
+            Inner::Compact(Dec3::First(_)) => {
+                f.write_str("failed to decode compact dynafed signblockscript")
+            }
+            Inner::Compact(Dec3::Second(_)) => {
+                f.write_str("failed to decode compact dynafed signblock_witness_limit")
+            }
+            Inner::Compact(Dec3::Third(_)) => {
+                f.write_str("failed to decode compact dynafed elided_root")
+            }
+            Inner::Full(_) => f.write_str("failed to decode full dynafed parameters"),
+            Inner::InvalidType { tag } => {
+                write!(f, "invalid dynafed parameters serialize type 0x{:02x}", tag)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParamsDecoderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        use ParamsDecoderErrorInner as Inner;
+        match self.0 {
+            Inner::DecodeType(ref e) => Some(e),
+            Inner::Compact(ref e) => e.source(),
+            Inner::Full(ref e) => Some(e),
+            Inner::InvalidType { .. } => None,
+        }
+    }
+}
+
 impl Encodable for Params {
     fn consensus_encode<S: io::Write>(&self, mut s: S) -> Result<usize, encode::Error> {
         Ok(match *self {
@@ -749,7 +1147,6 @@ mod tests {
         let params = Params::Full(full.clone());
         assert_eq!(params.full(), Some(&full));
         assert_eq!(params.clone().into_full(), Some(full.clone()));
-        assert_eq!(params.extra_root(), extra_root);
         assert_eq!(params.calculate_root(), root);
 
         assert_eq!(
@@ -764,7 +1161,6 @@ mod tests {
         );
         assert_eq!(compact.calculate_root(), full.calculate_root());
         assert_eq!(compact.elided_root(), Some(&extra_root));
-        assert_eq!(compact.extra_root(), extra_root);
     }
 
     #[cfg(feature = "serde")]
@@ -794,5 +1190,76 @@ mod tests {
         assert_ne!(old_encoded, encoded);
         let decoded: Params = serde_json::from_str(&old_encoded).unwrap();
         assert_eq!(full, decoded);
+    }
+
+    fn assert_roundtrip_equiv<'e, T>(val: &'e T)
+    where
+        T: Encodable + Decodable + encoding::Encode + encoding::Decode + PartialEq + fmt::Debug,
+        T::Encoder<'e>: encoding::ExactSizeEncoder,
+        <<T as encoding::Decode>::Decoder as encoding::Decoder>::Error: fmt::Debug,
+    {
+        use crate::encoding::{Encoder as _, ExactSizeEncoder as _};
+
+        let mut bytes = encoding::encode_to_vec(val);
+        assert_eq!(bytes, encode::serialize(val));
+
+        let mut enc = val.encoder();
+        let mut streamed = Vec::new();
+        loop {
+            assert_eq!(enc.len(), bytes.len() - streamed.len());
+            streamed.extend_from_slice(enc.current_chunk());
+            if enc.advance().has_finished() {
+                break;
+            }
+        }
+        assert_eq!(streamed, bytes);
+
+        let mut iter = encoding::EncoderByteIter::new(val.encoder());
+        for (idx, byte) in bytes.iter().enumerate() {
+            assert_eq!(iter.len(), bytes.len() - idx);
+            assert_eq!(iter.next(), Some(*byte));
+        }
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.len(), 0);
+
+        assert_eq!(encoding::decode_from_slice::<T>(&bytes).unwrap(), *val);
+        assert!(encoding::decode_from_slice::<T>(&bytes[..bytes.len() - 1]).is_err());
+
+        bytes.push(0x00);
+        assert!(encoding::decode_from_slice::<T>(&bytes).is_err());
+        let mut reader = bytes.as_slice();
+        assert_eq!(encoding::decode_from_read_unbuffered::<T, _>(&mut reader).unwrap(), *val);
+        assert_eq!(reader, &[0x00]);
+    }
+
+    #[test]
+    fn test_encoding_params_and_full_params() {
+        let mut multi_ext: Vec<Vec<u8>> = (0u8..252).map(|i| vec![i]).collect();
+        multi_ext.push(vec![0x77; 254]);
+
+        for full in [
+            FullParams::new(Script::new(), 0, bitcoin::ScriptBuf::new(), vec![], vec![]),
+            FullParams::new(
+                vec![0x01, 0x02].into(),
+                u32::MAX,
+                vec![0x04, 0x05].into(),
+                vec![0x06, 0x07],
+                vec![vec![0x08, 0x09], vec![], vec![0x0a]],
+            ),
+            FullParams::new(
+                vec![0x42; 300].into(),
+                0x1234_5678,
+                vec![0x33; 260].into(),
+                vec![0x55; 253],
+                multi_ext,
+            ),
+        ] {
+            assert_roundtrip_equiv(&full);
+            assert_roundtrip_equiv(&Params::Full(full.clone()));
+            assert_roundtrip_equiv(&full.into_compact());
+        }
+
+        assert_roundtrip_equiv(&Params::Null);
+        assert!(encoding::decode_from_slice::<Params>(&[3]).is_err());
     }
 }
