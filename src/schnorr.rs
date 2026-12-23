@@ -217,16 +217,17 @@ impl SchnorrSig {
 
     /// Deserialize from slice
     pub fn from_slice(sl: &[u8]) -> Result<Self, SchnorrSigError> {
-        if sl.len() == SCHNORR_SIGNATURE_SIZE {
-            // default type
-            let sig = secp256k1_zkp::schnorr::Signature::from_slice(sl)
-                .map_err(|_| SchnorrSigError::InvalidSchnorrSig)?;
-            return Ok( SchnorrSig { sig, hash_ty : SchnorrSighashType::Default });
-        }
-        let (hash_ty, sig) = sl.split_last()
-            .ok_or(SchnorrSigError::InvalidSchnorrSig)?;
-        let hash_ty = SchnorrSighashType::from_u8(*hash_ty)
-            .ok_or(SchnorrSigError::InvalidSighashType(*hash_ty))?;
+        let (sig, hash_ty) = match sl {
+            sig if sig.len() == SCHNORR_SIGNATURE_SIZE => (sig, SchnorrSighashType::Default),
+            [sig @ .., byte] if sig.len() == SCHNORR_SIGNATURE_SIZE => {
+                // BIP-341: a 65-byte signature must not end in 0x00.
+                let hash_ty = SchnorrSighashType::from_u8(*byte)
+                    .filter(|&ty| ty != SchnorrSighashType::Default)
+                    .ok_or(SchnorrSigError::InvalidSighashType(*byte))?;
+                (sig, hash_ty)
+            }
+            _ => return Err(SchnorrSigError::InvalidSchnorrSig),
+        };
         let sig = secp256k1_zkp::schnorr::Signature::from_slice(sig)
             .map_err(|_| SchnorrSigError::InvalidSchnorrSig)?;
         Ok(SchnorrSig { sig, hash_ty })
