@@ -1191,4 +1191,75 @@ mod tests {
         let decoded: Params = serde_json::from_str(&old_encoded).unwrap();
         assert_eq!(full, decoded);
     }
+
+    fn assert_roundtrip_equiv<'e, T>(val: &'e T)
+    where
+        T: Encodable + Decodable + encoding::Encode + encoding::Decode + PartialEq + fmt::Debug,
+        T::Encoder<'e>: encoding::ExactSizeEncoder,
+        <<T as encoding::Decode>::Decoder as encoding::Decoder>::Error: fmt::Debug,
+    {
+        use crate::encoding::{Encoder as _, ExactSizeEncoder as _};
+
+        let mut bytes = encoding::encode_to_vec(val);
+        assert_eq!(bytes, encode::serialize(val));
+
+        let mut enc = val.encoder();
+        let mut streamed = Vec::new();
+        loop {
+            assert_eq!(enc.len(), bytes.len() - streamed.len());
+            streamed.extend_from_slice(enc.current_chunk());
+            if enc.advance().has_finished() {
+                break;
+            }
+        }
+        assert_eq!(streamed, bytes);
+
+        let mut iter = encoding::EncoderByteIter::new(val.encoder());
+        for (idx, byte) in bytes.iter().enumerate() {
+            assert_eq!(iter.len(), bytes.len() - idx);
+            assert_eq!(iter.next(), Some(*byte));
+        }
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.len(), 0);
+
+        assert_eq!(encoding::decode_from_slice::<T>(&bytes).unwrap(), *val);
+        assert!(encoding::decode_from_slice::<T>(&bytes[..bytes.len() - 1]).is_err());
+
+        bytes.push(0x00);
+        assert!(encoding::decode_from_slice::<T>(&bytes).is_err());
+        let mut reader = bytes.as_slice();
+        assert_eq!(encoding::decode_from_read_unbuffered::<T, _>(&mut reader).unwrap(), *val);
+        assert_eq!(reader, &[0x00]);
+    }
+
+    #[test]
+    fn test_encoding_params_and_full_params() {
+        let mut multi_ext: Vec<Vec<u8>> = (0u8..252).map(|i| vec![i]).collect();
+        multi_ext.push(vec![0x77; 254]);
+
+        for full in [
+            FullParams::new(Script::new(), 0, bitcoin::ScriptBuf::new(), vec![], vec![]),
+            FullParams::new(
+                vec![0x01, 0x02].into(),
+                u32::MAX,
+                vec![0x04, 0x05].into(),
+                vec![0x06, 0x07],
+                vec![vec![0x08, 0x09], vec![], vec![0x0a]],
+            ),
+            FullParams::new(
+                vec![0x42; 300].into(),
+                0x1234_5678,
+                vec![0x33; 260].into(),
+                vec![0x55; 253],
+                multi_ext,
+            ),
+        ] {
+            assert_roundtrip_equiv(&full);
+            assert_roundtrip_equiv(&Params::Full(full.clone()));
+            assert_roundtrip_equiv(&full.into_compact());
+        }
+
+        assert_roundtrip_equiv(&Params::Null);
+        assert!(encoding::decode_from_slice::<Params>(&[3]).is_err());
+    }
 }
