@@ -217,16 +217,17 @@ impl SchnorrSig {
 
     /// Deserialize from slice
     pub fn from_slice(sl: &[u8]) -> Result<Self, SchnorrSigError> {
-        if sl.len() == SCHNORR_SIGNATURE_SIZE {
-            // default type
-            let sig = secp256k1_zkp::schnorr::Signature::from_slice(sl)
-                .map_err(|_| SchnorrSigError::InvalidSchnorrSig)?;
-            return Ok( SchnorrSig { sig, hash_ty : SchnorrSighashType::Default });
-        }
-        let (hash_ty, sig) = sl.split_last()
-            .ok_or(SchnorrSigError::InvalidSchnorrSig)?;
-        let hash_ty = SchnorrSighashType::from_u8(*hash_ty)
-            .ok_or(SchnorrSigError::InvalidSighashType(*hash_ty))?;
+        let (sig, hash_ty) = match sl {
+            sig if sig.len() == SCHNORR_SIGNATURE_SIZE => (sig, SchnorrSighashType::Default),
+            [sig @ .., byte] if sig.len() == SCHNORR_SIGNATURE_SIZE => {
+                // BIP-341: a 65-byte signature must not end in 0x00.
+                let hash_ty = SchnorrSighashType::from_u8(*byte)
+                    .filter(|&ty| ty != SchnorrSighashType::Default)
+                    .ok_or(SchnorrSigError::InvalidSighashType(*byte))?;
+                (sig, hash_ty)
+            }
+            _ => return Err(SchnorrSigError::InvalidSchnorrSig),
+        };
         let sig = secp256k1_zkp::schnorr::Signature::from_slice(sig)
             .map_err(|_| SchnorrSigError::InvalidSchnorrSig)?;
         Ok(SchnorrSig { sig, hash_ty })
@@ -267,3 +268,56 @@ impl fmt::Display for SchnorrSigError {
 }
 
 impl ::std::error::Error for SchnorrSigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode;
+    use crate::pset::{serialize::Deserialize, PsbtSighashType};
+
+    #[test]
+    fn schnorr_sig_roundtrip() {
+        for byte in [0x00, 0x01, 0x02, 0x03, 0x81, 0x82, 0x83] {
+            let mut bytes = vec![1; SCHNORR_SIGNATURE_SIZE];
+            if byte != 0 {
+                bytes.push(byte);
+            }
+            let sig = SchnorrSig::from_slice(&bytes).unwrap();
+            assert_eq!(sig.hash_ty as u8, byte);
+            assert_eq!(SchnorrSig::deserialize(&bytes).unwrap(), sig);
+            assert_eq!(sig.to_vec(), bytes);
+        }
+    }
+
+    #[test]
+    fn schnorr_sig_rejects_explicit_default_sighash() {
+        let sighash = PsbtSighashType::deserialize(&[0; 4]).unwrap();
+        assert_eq!(sighash.schnorr_hash_ty(), Some(SchnorrSighashType::Default));
+
+        let mut bytes = [1; SCHNORR_SIGNATURE_SIZE + 1];
+        for byte in [0x00, 0xff] {
+            bytes[SCHNORR_SIGNATURE_SIZE] = byte;
+            assert_eq!(
+                SchnorrSig::from_slice(&bytes),
+                Err(SchnorrSigError::InvalidSighashType(byte))
+            );
+            assert!(matches!(
+                SchnorrSig::deserialize(&bytes),
+                Err(encode::Error::ParseFailed("Invalid Sighash type"))
+            ));
+        }
+    }
+
+    #[test]
+    fn schnorr_sig_checks_length_before_sighash() {
+        let bytes = [0xff; SCHNORR_SIGNATURE_SIZE + 2];
+        for len in [0, SCHNORR_SIGNATURE_SIZE - 1, bytes.len()] {
+            let sig = &bytes[..len];
+            assert_eq!(SchnorrSig::from_slice(sig), Err(SchnorrSigError::InvalidSchnorrSig));
+            assert!(matches!(
+                SchnorrSig::deserialize(sig),
+                Err(encode::Error::ParseFailed("Invalid Schnorr signature len"))
+            ));
+        }
+    }
+}
